@@ -8,6 +8,8 @@ namespace LanScreenShare.Capture;
 
 public sealed class DesktopFrameH264Codec
 {
+    private const int MaxDecodeReadAttempts = 8;
+
     private static readonly object MediaFoundationSync = new();
     private static bool _mediaFoundationStarted;
 
@@ -99,12 +101,27 @@ public sealed class DesktopFrameH264Codec
             outputMediaType.Set(MediaTypeAttributeKeys.Subtype, VideoFormatGuids.Rgb32);
             sourceReader.SetCurrentMediaType(SourceReaderIndex.FirstVideoStream, outputMediaType);
 
-            var sample = sourceReader.ReadSample(
-                SourceReaderIndex.FirstVideoStream,
-                SourceReaderControlFlag.None,
-                out _,
-                out var streamFlags,
-                out _);
+            IMFSample? sample = null;
+            SourceReaderFlag streamFlags = SourceReaderFlag.None;
+            for (var attempt = 0; attempt < MaxDecodeReadAttempts; attempt++)
+            {
+                sample = sourceReader.ReadSample(
+                    SourceReaderIndex.FirstVideoStream,
+                    SourceReaderControlFlag.None,
+                    out _,
+                    out streamFlags,
+                    out _);
+
+                if (sample is not null)
+                {
+                    break;
+                }
+
+                if ((streamFlags & SourceReaderFlag.EndOfStream) == SourceReaderFlag.EndOfStream)
+                {
+                    break;
+                }
+            }
 
             if (sample is null)
             {
@@ -183,12 +200,12 @@ public sealed class DesktopFrameH264Codec
 
     private static void CopyToMediaBuffer(IMFMediaBuffer buffer, byte[] source)
     {
-            buffer.Lock(out var targetPtr, out _, out _);
-            try
-            {
-                Marshal.Copy(source, 0, targetPtr, source.Length);
-                buffer.CurrentLength = source.Length;
-            }
+        buffer.Lock(out var targetPtr, out _, out _);
+        try
+        {
+            Marshal.Copy(source, 0, targetPtr, source.Length);
+            buffer.CurrentLength = source.Length;
+        }
         finally
         {
             buffer.Unlock();

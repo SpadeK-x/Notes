@@ -1,5 +1,6 @@
 ﻿using System.Collections.ObjectModel;
 using System.Windows;
+using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using LanScreenShare.Capture;
@@ -17,8 +18,11 @@ public partial class MainWindow : Window
     private const int DefaultMessagePort = 50555;
     private const int PreviewIntervalMs = 120;
     private const int VideoSendIntervalMs = 350;
+    private const int VideoJpegQuality = 55;
     private const int H264TargetFps = 4;
     private const int H264TargetBitrate = 700_000;
+    private const int MaxTransportWidth = 1280;
+    private const int MaxTransportHeight = 720;
 
     private readonly IAppLogger _logger;
     private readonly IOverlayWindowController _overlayController;
@@ -36,6 +40,9 @@ public partial class MainWindow : Window
     private long _nextVideoFrameSequence = 1;
     private DateTimeOffset _lastVideoFrameSentAt = DateTimeOffset.MinValue;
     private bool _isSendingVideoFrame;
+    private bool _preferH264Encoding = true;
+    private int _h264EncodeFailureCount;
+    private int _videoSendFailureCount;
     private DateTimeOffset _remoteFpsWindowStartedAt = DateTimeOffset.MinValue;
     private int _remoteFramesInWindow;
     private int _remoteFps;
@@ -386,29 +393,89 @@ public partial class MainWindow : Window
         _isSendingVideoFrame = true;
         try
         {
-            if (!_frameH264Codec.TryEncodeFrame(frame, H264TargetFps, H264TargetBitrate, out var payload, out var encodeError) || payload is null)
+            var transportFrame = PrepareTransportFrame(frame);
+            byte[]? payload = null;
+            string? encodeError = null;
+            var encoding = VideoFrameEncodings.H264;
+
+            if (_preferH264Encoding)
             {
-                LogWarning("Video", $"A failed to encode H.264 frame: {encodeError}");
-                return;
+                if (_frameH264Codec.TryEncodeFrame(transportFrame, H264TargetFps, H264TargetBitrate, out payload, out encodeError) &&
+                    payload is not null)
+                {
+                    _h264EncodeFailureCount = 0;
+                }
+                else
+                {
+                    _h264EncodeFailureCount++;
+                    LogWarning("Video", $"A failed to encode H.264 frame: {encodeError}");
+                    if (_h264EncodeFailureCount >= 3)
+                    {
+                        _preferH264Encoding = false;
+                        LogWarning("Video", "H.264 encoding failed repeatedly; switched to JPEG fallback for compatibility.");
+                    }
+                }
+            }
+
+            if (payload is null)
+            {
+                if (!_frameImageCodec.TryEncodeJpeg(transportFrame, VideoJpegQuality, out payload, out encodeError) || payload is null)
+                {
+                    LogWarning("Video", $"A failed to encode JPEG fallback frame: {encodeError}");
+                    return;
+                }
+
+                encoding = VideoFrameEncodings.Jpeg;
             }
 
             var packet = new VideoFramePacket(
                 SequenceId: _nextVideoFrameSequence++,
                 CapturedAt: DateTimeOffset.UtcNow,
-                Width: frame.PixelWidth,
-                Height: frame.PixelHeight,
-                Encoding: VideoFrameEncodings.H264,
+                Width: transportFrame.PixelWidth,
+                Height: transportFrame.PixelHeight,
+                Encoding: encoding,
                 Payload: payload);
 
             if (await _messageHost.SendVideoFrameAsync(packet))
             {
                 _lastVideoFrameSentAt = now;
+                _videoSendFailureCount = 0;
+            }
+            else
+            {
+                _videoSendFailureCount++;
+                if (_videoSendFailureCount % 10 == 0)
+                {
+                    LogWarning("Video", $"A failed to send video frame {packet.SequenceId} ({encoding}, {payload.Length} bytes).");
+                }
             }
         }
         finally
         {
             _isSendingVideoFrame = false;
         }
+    }
+
+    private static BitmapSource PrepareTransportFrame(BitmapSource source)
+    {
+        var width = source.PixelWidth;
+        var height = source.PixelHeight;
+        if (width <= 0 || height <= 0)
+        {
+            return source;
+        }
+
+        var scaleX = (double)MaxTransportWidth / width;
+        var scaleY = (double)MaxTransportHeight / height;
+        var scale = Math.Min(1.0, Math.Min(scaleX, scaleY));
+        if (scale >= 0.999)
+        {
+            return source;
+        }
+
+        var transformed = new TransformedBitmap(source, new ScaleTransform(scale, scale));
+        transformed.Freeze();
+        return transformed;
     }
 
     private void UpdateRemoteFpsWindow(DateTimeOffset now)
@@ -462,4 +529,5 @@ public partial class MainWindow : Window
         }
     }
 }
+
 
