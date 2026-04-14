@@ -1,5 +1,6 @@
-﻿using System.Collections.ObjectModel;
+using System.Collections.ObjectModel;
 using System.Windows;
+using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
@@ -17,12 +18,17 @@ public partial class MainWindow : Window
 {
     private const int DefaultMessagePort = 50555;
     private const int PreviewIntervalMs = 120;
-    private const int VideoSendIntervalMs = 350;
-    private const int VideoJpegQuality = 55;
-    private const int H264TargetFps = 4;
-    private const int H264TargetBitrate = 700_000;
-    private const int MaxTransportWidth = 1280;
-    private const int MaxTransportHeight = 720;
+    private const int VideoSendIntervalMs = 200;
+    private const int VideoJpegQuality = 85;
+    private const int H264TargetFps = 8;
+    private const int H264TargetBitrate = 6_000_000;
+    private const int MaxTransportWidth = 2560;
+    private const int MaxTransportHeight = 1440;
+    private const double RemoteZoomMin = 0.5;
+    private const double RemoteZoomMax = 5.0;
+    private const double RemoteZoomStep = 0.1;
+    private const double RemoteViewportHeightMin = 420;
+    private const double RemoteViewportHeightMax = 2200;
 
     private readonly IAppLogger _logger;
     private readonly IOverlayWindowController _overlayController;
@@ -46,6 +52,13 @@ public partial class MainWindow : Window
     private DateTimeOffset _remoteFpsWindowStartedAt = DateTimeOffset.MinValue;
     private int _remoteFramesInWindow;
     private int _remoteFps;
+    private double _remoteViewerZoom = 1.0;
+    private bool _isUpdatingRemoteZoomUi;
+    private bool _isUpdatingRemoteViewportUi;
+    private bool _isRemoteFocusMode;
+    private GridLength _leftPanelWidthBeforeFocus = new(280);
+    private GridLength _leftPanelSpacerWidthBeforeFocus = new(16);
+    private WindowState _windowStateBeforeFocus = WindowState.Normal;
 
     public MainWindow()
     {
@@ -84,6 +97,8 @@ public partial class MainWindow : Window
         UpdateRole(AppRole.None);
         UpdateConnectionState(ConnectionState.Disconnected);
         RefreshOverlayStatus();
+        ApplyRemoteViewerZoom(1.0, syncSlider: true);
+        ApplyRemoteViewerViewportHeight(RemoteViewerContainerBorder.Height, syncSlider: true);
         CapturePreviewStatusTextBlock.Text = "Preview is stopped.";
         RemoteViewerStatusTextBlock.Text = "Remote viewer is idle.";
         LogInfo("App", "MVP shell started.");
@@ -503,6 +518,121 @@ public partial class MainWindow : Window
         _remoteFpsWindowStartedAt = DateTimeOffset.MinValue;
         _remoteFramesInWindow = 0;
         _remoteFps = 0;
+    }
+
+
+    private void RemoteZoomSlider_OnValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+    {
+        if (_isUpdatingRemoteZoomUi)
+        {
+            return;
+        }
+
+        ApplyRemoteViewerZoom(e.NewValue, syncSlider: false);
+    }
+
+    private void RemoteZoomOutButton_OnClick(object sender, RoutedEventArgs e) =>
+        ApplyRemoteViewerZoom(_remoteViewerZoom - RemoteZoomStep, syncSlider: true);
+
+    private void RemoteZoomResetButton_OnClick(object sender, RoutedEventArgs e) =>
+        ApplyRemoteViewerZoom(1.0, syncSlider: true);
+
+    private void RemoteZoomInButton_OnClick(object sender, RoutedEventArgs e) =>
+        ApplyRemoteViewerZoom(_remoteViewerZoom + RemoteZoomStep, syncSlider: true);
+
+    private void RemoteViewportHeightSlider_OnValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+    {
+        if (_isUpdatingRemoteViewportUi)
+        {
+            return;
+        }
+
+        ApplyRemoteViewerViewportHeight(e.NewValue, syncSlider: false);
+    }
+
+    private void RemoteFocusModeButton_OnClick(object sender, RoutedEventArgs e)
+    {
+        if (!_isRemoteFocusMode)
+        {
+            _isRemoteFocusMode = true;
+            _windowStateBeforeFocus = WindowState;
+            _leftPanelWidthBeforeFocus = LeftPanelColumn.Width;
+            _leftPanelSpacerWidthBeforeFocus = LeftPanelSpacerColumn.Width;
+
+            TopBannerBorder.Visibility = Visibility.Collapsed;
+            LeftSidebarPanel.Visibility = Visibility.Collapsed;
+            LeftPanelColumn.Width = new GridLength(0);
+            LeftPanelSpacerColumn.Width = new GridLength(0);
+            MessageDemoBorder.Visibility = Visibility.Collapsed;
+            CapturePreviewSection.Visibility = Visibility.Collapsed;
+            ActivityLogSection.Visibility = Visibility.Collapsed;
+
+            WindowState = WindowState.Maximized;
+            var viewportHeight = Math.Max(680, SystemParameters.WorkArea.Height - 120);
+            ApplyRemoteViewerViewportHeight(viewportHeight, syncSlider: true);
+            RemoteFocusModeButton.Content = "Exit Focus";
+            return;
+        }
+
+        _isRemoteFocusMode = false;
+        TopBannerBorder.Visibility = Visibility.Visible;
+        LeftSidebarPanel.Visibility = Visibility.Visible;
+        LeftPanelColumn.Width = _leftPanelWidthBeforeFocus;
+        LeftPanelSpacerColumn.Width = _leftPanelSpacerWidthBeforeFocus;
+        MessageDemoBorder.Visibility = Visibility.Visible;
+        CapturePreviewSection.Visibility = Visibility.Visible;
+        ActivityLogSection.Visibility = Visibility.Visible;
+        WindowState = _windowStateBeforeFocus;
+        ApplyRemoteViewerViewportHeight(RemoteViewportHeightSlider.Value, syncSlider: true);
+        RemoteFocusModeButton.Content = "Focus Mode";
+    }
+
+    private void RemoteViewerScrollViewer_OnPreviewMouseWheel(object sender, MouseWheelEventArgs e)
+    {
+        var delta = e.Delta > 0 ? RemoteZoomStep : -RemoteZoomStep;
+        ApplyRemoteViewerZoom(_remoteViewerZoom + delta, syncSlider: true);
+        e.Handled = true;
+    }
+
+    private void ApplyRemoteViewerZoom(double zoom, bool syncSlider)
+    {
+        var clamped = Math.Clamp(zoom, RemoteZoomMin, RemoteZoomMax);
+        _remoteViewerZoom = clamped;
+
+        if (RemoteViewerScaleTransform is null || RemoteZoomPercentTextBlock is null || RemoteZoomSlider is null)
+        {
+            return;
+        }
+
+        RemoteViewerScaleTransform.ScaleX = clamped;
+        RemoteViewerScaleTransform.ScaleY = clamped;
+        RemoteZoomPercentTextBlock.Text = $"{clamped * 100:0}%";
+
+        if (syncSlider)
+        {
+            _isUpdatingRemoteZoomUi = true;
+            RemoteZoomSlider.Value = clamped;
+            _isUpdatingRemoteZoomUi = false;
+        }
+    }
+
+    private void ApplyRemoteViewerViewportHeight(double height, bool syncSlider)
+    {
+        var clamped = Math.Clamp(height, RemoteViewportHeightMin, RemoteViewportHeightMax);
+        if (RemoteViewerContainerBorder is null || RemoteViewportHeightTextBlock is null || RemoteViewportHeightSlider is null)
+        {
+            return;
+        }
+
+        RemoteViewerContainerBorder.Height = clamped;
+        RemoteViewportHeightTextBlock.Text = $"{clamped:0} px";
+
+        if (syncSlider)
+        {
+            _isUpdatingRemoteViewportUi = true;
+            RemoteViewportHeightSlider.Value = clamped;
+            _isUpdatingRemoteViewportUi = false;
+        }
     }
 
     private void ShowOverlayMessage(string content, string source)
