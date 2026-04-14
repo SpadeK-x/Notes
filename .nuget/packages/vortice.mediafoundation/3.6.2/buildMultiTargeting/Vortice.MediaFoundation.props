@@ -1,0 +1,5 @@
+<Project>
+  <ItemGroup>
+    <SharpGenConsumerMapping Include="$([MSBuild]::NormalizePath('$(MSBuildThisFileDirectory)', '..', 'build', 'Vortice.MediaFoundation.BindMapping.xml'))"/>
+  </ItemGroup>
+</Project>
